@@ -1,0 +1,114 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index e1f0ed6..2ea1d97 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,10 @@
+ 
+ [patch.crates-io]
+ async-openai = { git = "https://github.com/our-forks/async-openai.git", rev = "95b52ebdedf42143083cf3d6f0e0be7c84e9c808" }
++# i686: upstream uses core::arch::x86_64 unconditionally inside a cfg(x86|x86_64) block
++fastant = { path = "../patches/fastant" }
++# i686: nono only defined SYS_OPENAT{,2} for x86_64 and aarch64
++nono = { path = "../patches/nono" }
+ 
+ [workspace]
+ resolver = "2"
+diff --git a/crates/codegen/xai-grok-pager/src/app/mermaid_worker.rs b/crates/codegen/xai-grok-pager/src/app/mermaid_worker.rs
+index 4adfeb0..9848247 100644
+--- a/crates/codegen/xai-grok-pager/src/app/mermaid_worker.rs
++++ b/crates/codegen/xai-grok-pager/src/app/mermaid_worker.rs
+@@ -526,12 +526,13 @@ fn cap_child_address_space() {
+         if libc::getrlimit(libc::RLIMIT_AS, &mut lim) != 0 {
+             return;
+         }
+-        // Respect any existing (lower) hard limit; never raise it. `rlim_t` is
+-        // `u64` on Linux, so the cap const needs no cast.
++        // Respect any existing (lower) hard limit; never raise it.
++        // `rlim_t` is u64 on x86_64 Linux and u32 on i686 — cast via rlim_t.
++        let cap_bytes = CHILD_ADDRESS_SPACE_CAP_BYTES as libc::rlim_t;
+         let cap = if lim.rlim_max == libc::RLIM_INFINITY {
+-            CHILD_ADDRESS_SPACE_CAP_BYTES
++            cap_bytes
+         } else {
+-            CHILD_ADDRESS_SPACE_CAP_BYTES.min(lim.rlim_max)
++            cap_bytes.min(lim.rlim_max)
+         };
+         if lim.rlim_cur == libc::RLIM_INFINITY || lim.rlim_cur > cap {
+             lim.rlim_cur = cap;
+diff --git a/crates/codegen/xai-grok-sandbox/src/child_net.rs b/crates/codegen/xai-grok-sandbox/src/child_net.rs
+index 8569091..e576a8b 100644
+--- a/crates/codegen/xai-grok-sandbox/src/child_net.rs
++++ b/crates/codegen/xai-grok-sandbox/src/child_net.rs
+@@ -20,7 +20,9 @@ mod ns_lockdown {
+     pub(super) const EXPECTED_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+     #[cfg(target_arch = "aarch64")]
+     pub(super) const EXPECTED_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
++    #[cfg(target_arch = "x86")]
++    pub(super) const EXPECTED_ARCH: u32 = 0x4000_0003; // AUDIT_ARCH_I386
++    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")))]
+     pub(super) const EXPECTED_ARCH: u32 = 0;
+ 
+     pub(super) const CLONE_NAMESPACE_BITS: u32 = (libc::CLONE_NEWNS as u32)
+@@ -140,7 +142,10 @@ mod ns_lockdown {
+ 
+ /// # Safety
+ /// After fork / before exec.
+-#[cfg(target_os = "linux")]
++///
++/// Note: on i686 Linux, socket syscalls go through `socketcall` and libc does not
++/// expose `SYS_accept` / friends. The full filter is only built for x86_64/aarch64.
++#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+ pub unsafe fn install_child_network_filter() -> std::io::Result<()> {
+     use libc::{
+         BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, PR_SET_NO_NEW_PRIVS,
+@@ -212,6 +217,11 @@ pub unsafe fn install_child_network_filter() -> std::io::Result<()> {
+     Ok(())
+ }
+ 
++#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
++pub unsafe fn install_child_network_filter() -> std::io::Result<()> {
++    Ok(())
++}
++
+ /// Deny nested namespace creation on all threads (TSYNC).
+ /// Ordinary process creation uses legacy clone after clone3 returns ENOSYS.
+ ///
+diff --git a/crates/codegen/xai-grok-shell-base/src/cpu_profile.rs b/crates/codegen/xai-grok-shell-base/src/cpu_profile.rs
+index 60eda74..857a07b 100644
+--- a/crates/codegen/xai-grok-shell-base/src/cpu_profile.rs
++++ b/crates/codegen/xai-grok-shell-base/src/cpu_profile.rs
+@@ -668,17 +668,22 @@ mod platform {
+         frequency_hz: i32,
+         svg_path: &Path,
+     ) -> Result<Box<dyn ProfilerEngine>, ControlError> {
+-        let guard = pprof::ProfilerGuardBuilder::default()
+-            .frequency(frequency_hz)
+-            .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+-            .build()
+-            .map_err(|err| {
+-                ControlError::with_details(
+-                    ControlErrorCode::InternalError,
+-                    "failed to start CPU profiler",
+-                    serde_json::json!({ "error": err.to_string(), "frequency_hz": frequency_hz }),
+-                )
+-            })?;
++        // pprof::blocklist is only implemented for x86_64/aarch64/riscv64/loongarch64
++        let builder = pprof::ProfilerGuardBuilder::default().frequency(frequency_hz);
++        #[cfg(any(
++            target_arch = "x86_64",
++            target_arch = "aarch64",
++            target_arch = "riscv64",
++            target_arch = "loongarch64"
++        ))]
++        let builder = builder.blocklist(&["libc", "libgcc", "pthread", "vdso"]);
++        let guard = builder.build().map_err(|err| {
++            ControlError::with_details(
++                ControlErrorCode::InternalError,
++                "failed to start CPU profiler",
++                serde_json::json!({ "error": err.to_string(), "frequency_hz": frequency_hz }),
++            )
++        })?;
+ 
+         Ok(Box::new(PprofProfilerEngine {
+             guard,

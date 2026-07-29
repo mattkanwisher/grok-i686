@@ -1,0 +1,11 @@
+# Local rebuild workdirs
+/work/
+/build/
+/host-cargo/
+/host-rustup/
+/rust-dist/
+/cargo-home/
+/rustup-home/
+*.log
+*.partial
+.DS_Store
